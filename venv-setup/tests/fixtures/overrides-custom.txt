@@ -1,0 +1,5 @@
+# Force these versions where there are known (and managed) conflicts between package dependencies and constraint files
+
+# pygssearch has a bunch of upper bounded dependencies, which we ignore
+click>=8.3.3  # via drb~=2.2.2
+geojson>=3.1.0  # pygssearch depends on geojson~=3.1.0

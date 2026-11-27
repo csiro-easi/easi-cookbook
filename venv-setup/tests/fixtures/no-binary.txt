@@ -1,0 +1,10 @@
+--no-binary Cython
+# geospatial libraries should in general not install binaries as they should all link to the same system build
+--no-binary GDAL
+--no-binary rasterio
+--no-binary Shapely
+--no-binary fiona
+--no-binary pyproj
+--no-binary netCDF4
+--no-binary geopandas
+--no-binary Cartopy

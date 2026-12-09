@@ -47,6 +47,13 @@ class SetupConfig:
     dry_run: bool = False
     verbose: bool = False
 
+    def __post_init__(self) -> None:
+        # Resolve editable paths to absolute so they are canonical everywhere
+        # (info file, CLI args reconstruction, create_environment).
+        self.editable = tuple(
+            str(Path(e).expanduser().resolve()) for e in self.editable
+        )
+
 
 @dataclass
 class EnvironmentResult:
@@ -117,10 +124,10 @@ def discover_constraint_files(*, policy: str, no_system_constraints: bool,
         if path in constraints:
             constraints.remove(path)
 
-    logger.debug("Discovered no-binary files: %s", no_binary)
-    logger.debug("Discovered gdal-pinned files: %s", gdal_pinned)
-    logger.debug("Discovered constraint files: %s", constraints)
-    logger.debug("Discovered override files: %s", overrides)
+    logger.debug(f"Discovered no-binary files: {no_binary}")
+    logger.debug(f"Discovered gdal-pinned files: {gdal_pinned}")
+    logger.debug(f"Discovered constraint files: {constraints}")
+    logger.debug(f"Discovered override files: {overrides}")
     return no_binary, gdal_pinned, constraints, overrides
 
 
@@ -202,7 +209,7 @@ def write_venv_info(environment: Path, config: "SetupConfig") -> None:
         },
     }
     info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
-    logger.debug("Wrote venv info to %s", info_path)
+    logger.info(f"Venv info written to {info_path}")
 
 
 def read_venv_info(environment: Path) -> dict | None:
@@ -437,7 +444,7 @@ def create_environment(config: SetupConfig) -> EnvironmentResult:
 
     resolution_output = "\n".join(part for part in (resolved_process.stdout, resolved_process.stderr) if part)
     resolved = parse_resolved_packages(resolution_output)
-    logger.debug("Resolved packages: %s", resolved)
+    logger.debug(f"Resolved packages: {resolved}")
 
     # Return the resolved packages if dry-run mode is enabled
     # Should we canonicalize the resolved packages here? They are already canonicalized in parse_resolved_packages
@@ -486,7 +493,7 @@ def create_environment(config: SetupConfig) -> EnvironmentResult:
                       "--display-name", display])
 
     write_venv_info(environment, config)
-    logger.info("Done. Activate with: source %s/bin/activate", environment)
+    logger.info(f"Done. Activate with: source {environment}/bin/activate")
     return EnvironmentResult(environment, resolved, extra, active_constraints, overrides)
 
 
@@ -514,6 +521,10 @@ def cli(ctx, packages, editable, name, base, constraints, overrides, policy,
         no_system_constraints, no_system_overrides, torch_backend,
         install_kernel, display_name, dry_run, verbose, update):
     """Create or update an EASI virtual environment."""
+    logging.basicConfig(
+        level=logging.DEBUG if verbose else logging.INFO,
+        format="%(levelname)s %(name)s: %(message)s" if verbose else "%(levelname)s: %(message)s",
+    )
     resolved_base = base.expanduser().resolve() if base else DEFAULT_BASE
 
     if update:

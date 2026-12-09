@@ -76,6 +76,7 @@ Core options:
 - `--install-kernel` register an IPython kernel
 - `--display-name TEXT` kernel display name
 - `--verbose` debug logging
+- `--update` re-run using the saved config (see [Updating an Environment](#updating-an-environment))
 
 Constraint controls:
 - `--constraints PATH` add extra constraint files (repeatable)
@@ -139,6 +140,27 @@ python easi-venv-setup.py \
   --overrides ./overrides-team.txt \
   --name geo-env
 ```
+
+## Updating an Environment
+
+After a successful install the script writes `easi-venv-info.json` inside the venv directory, recording the image name, timestamps, and the config used.
+
+Use `--update` to re-run with the saved config:
+
+```bash
+# Re-run the exact same config (e.g. after an image upgrade)
+python easi-venv-setup.py --update --name myvenv
+
+# Re-run and add a new package
+python easi-venv-setup.py --update --name myvenv -p scipy
+```
+
+Behaviour of `--update`:
+- **List options** (`--packages`, `--editable`, `--constraints`, `--overrides`): CLI values are *appended* to the saved list.
+- **Scalar options** (`--policy`, `--torch-backend`, flags): CLI value wins only when explicitly provided; otherwise the saved value is used.
+- If no info file exists (e.g. venv was created outside this script) a warning is printed and the script proceeds with the CLI options as given.
+
+> **Tip:** `easi-venv-info.json` is plain JSON — you can edit it directly to change the saved packages or policy before running `--update`.
 
 ## Using It as a Python API
 

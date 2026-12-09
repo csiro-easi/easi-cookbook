@@ -16,12 +16,16 @@ import sys
 import sysconfig
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Sequence
 
 import click
+from click.core import ParameterSource
 
 logger = logging.getLogger("easi-venv-setup")
+
+DEFAULT_BASE: Path = Path.home() / "venvs"
 
 
 @dataclass
@@ -31,7 +35,7 @@ class SetupConfig:
     packages: tuple[str, ...] = ()
     editable: tuple[str, ...] = ()
     name: str = "myvenv"
-    base: Path = field(default_factory=lambda: Path.home() / "venvs")
+    base: Path = DEFAULT_BASE
     constraints: tuple[Path, ...] = ()
     overrides: tuple[Path, ...] = ()
     policy: str = "latest"
@@ -130,6 +134,91 @@ def _deduplicate(paths: Sequence[Path]) -> list[Path]:
             seen.add(resolved)
             result.append(resolved)
     return result
+
+
+def find_image_name() -> str:
+    """Find the image name that is being used"""
+    return os.environ.get("JUPYTER_IMAGE", "Unknown")
+
+
+def _config_to_cli_args(config: "SetupConfig") -> list[str]:
+    """Reconstruct the CLI argument list from a SetupConfig."""
+    args = ["python3", "easi-venv-setup.py", "--name", config.name]
+    if config.base.expanduser().resolve() != DEFAULT_BASE.expanduser().resolve():
+        args += ["--base", str(config.base)]
+    for pkg in config.packages:
+        args += ["--packages", pkg]
+    for ed in config.editable:
+        args += ["--editable", str(ed)]
+    for c in config.constraints:
+        args += ["--constraints", str(c)]
+    for o in config.overrides:
+        args += ["--overrides", str(o)]
+    args += ["--policy", config.policy]
+    if config.no_system_constraints:
+        args.append("--no-system-constraints")
+    if config.no_system_overrides:
+        args.append("--no-system-overrides")
+    if config.torch_backend != "cpu":
+        args += ["--torch-backend", config.torch_backend]
+    if config.install_kernel:
+        args.append("--install-kernel")
+    if config.display_name is not None:
+        args += ["--display-name", config.display_name]
+    return args
+
+
+def write_venv_info(environment: Path, config: "SetupConfig") -> None:
+    """Write or update the venv info file inside the environment directory."""
+    info_path = environment / "easi-venv-info.json"
+    now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    created_at = now
+    if info_path.exists():
+        try:
+            existing = json.loads(info_path.read_text(encoding="utf-8"))
+            created_at = existing.get("created_at", now)
+        except (json.JSONDecodeError, OSError):
+            pass
+
+    info = {
+        "image": find_image_name(),
+        "created_at": created_at,
+        "updated_at": now,
+        "command": " ".join(_config_to_cli_args(config)),
+        "config": {
+            "packages": list(config.packages),
+            "editable": [str(p) for p in config.editable],
+            "name": config.name,
+            "base": str(config.base),
+            "constraints": [str(p) for p in config.constraints],
+            "overrides": [str(p) for p in config.overrides],
+            "policy": config.policy,
+            "no_system_constraints": config.no_system_constraints,
+            "no_system_overrides": config.no_system_overrides,
+            "torch_backend": config.torch_backend,
+            "install_kernel": config.install_kernel,
+            "display_name": config.display_name,
+        },
+    }
+    info_path.write_text(json.dumps(info, indent=2) + "\n", encoding="utf-8")
+    logger.debug("Wrote venv info to %s", info_path)
+
+
+def read_venv_info(environment: Path) -> dict | None:
+    """Read the venv info file from the environment directory.
+
+    Returns None if the file does not exist (e.g. venv was created before info
+    tracking was added, or was created outside this script).
+    """
+    info_path = environment / "easi-venv-info.json"
+    if not info_path.exists():
+        logger.warning(
+            f"No venv info file found at {info_path}. "
+            "The venv may not have been created by this script, or was created before info tracking was added."
+        )
+        return None
+    return json.loads(info_path.read_text(encoding="utf-8"))
 
 
 def find_base_python() -> Path:
@@ -396,15 +485,17 @@ def create_environment(config: SetupConfig) -> EnvironmentResult:
                 _run([str(venv_python), "-m", "ipykernel", "install", "--user", "--name", config.name,
                       "--display-name", display])
 
+    write_venv_info(environment, config)
     logger.info("Done. Activate with: source %s/bin/activate", environment)
     return EnvironmentResult(environment, resolved, extra, active_constraints, overrides)
 
 
 @click.command(context_settings={"help_option_names": ["-h", "--help"]})
+@click.pass_context
 @click.option("--packages", "-p", "packages", multiple=True, help="Package requirement; repeat for multiple packages.")
 @click.option("--editable", "-e", "editable", multiple=True, help="Editable project path; repeat for multiple projects.")
 @click.option("--name", default="myvenv", show_default=True, help="Virtual environment name.")
-@click.option("--base", type=click.Path(path_type=Path), default=None, help="Venv base directory.")
+@click.option("--base", type=click.Path(path_type=Path), default=None, help=f"Venv base directory (default: {DEFAULT_BASE}).")
 @click.option("--constraints", multiple=True, type=click.Path(path_type=Path), help="Additional constraint file; repeatable.")
 @click.option("--overrides", multiple=True, type=click.Path(path_type=Path), help="Additional override file; repeatable.")
 @click.option("--policy", type=click.Choice(["latest", "system"]), default="latest", show_default=True)
@@ -415,19 +506,68 @@ def create_environment(config: SetupConfig) -> EnvironmentResult:
 @click.option("--display-name", default=None, help="Jupyter kernel display name (default: same as --name).")
 @click.option("--dry-run", is_flag=True, help="Resolve dependencies without installing.")
 @click.option("--verbose", is_flag=True, help="Enable debug logging.")
-def cli(packages, editable, name, base, constraints, overrides, policy,
+@click.option("--update", is_flag=True,
+              help="Re-run using the saved config from the venv info file. "
+                   "List options (--packages, --editable, --constraints, --overrides) are appended to the saved values. "
+                   "All other options override the saved values only when explicitly provided.")
+def cli(ctx, packages, editable, name, base, constraints, overrides, policy,
         no_system_constraints, no_system_overrides, torch_backend,
-        install_kernel, display_name, dry_run, verbose):
+        install_kernel, display_name, dry_run, verbose, update):
     """Create or update an EASI virtual environment."""
-    config = SetupConfig(
-        packages=tuple(packages), editable=tuple(editable), name=name,
-        base=(base.expanduser().resolve() if base else Path.home() / "venvs"),
-        display_name=display_name, constraints=tuple(Path(p) for p in constraints),
-        overrides=tuple(Path(p) for p in overrides), policy=policy,
-        no_system_constraints=no_system_constraints, no_system_overrides=no_system_overrides,
-        torch_backend=torch_backend, install_kernel=install_kernel,
-        dry_run=dry_run, verbose=verbose,
-    )
+    resolved_base = base.expanduser().resolve() if base else DEFAULT_BASE
+
+    if update:
+        environment = resolved_base / name
+        saved_info = read_venv_info(environment)
+        saved = saved_info["config"] if saved_info else {}
+
+        if saved_info:
+            saved_image = saved_info.get("image", "Unknown")
+            current_image = find_image_name()
+            if saved_image != current_image:
+                logger.warning(
+                    f"Image mismatch: venv was built against '{saved_image}' but current image is '{current_image}'. "
+                    "Dependency resolution may differ — proceed with caution."
+                )
+
+        # Additive list options: CLI values are appended to saved values
+        merged_packages = tuple(saved.get("packages", [])) + tuple(packages)
+        merged_editable = tuple(saved.get("editable", [])) + tuple(editable)
+        merged_constraints = tuple(Path(p) for p in saved.get("constraints", [])) + tuple(Path(p) for p in constraints)
+        merged_overrides = tuple(Path(p) for p in saved.get("overrides", [])) + tuple(Path(p) for p in overrides)
+
+        # Scalar options: use CLI value only when explicitly provided on the command line
+        def _resolve(param_name: str, saved_key: str, default):
+            if ctx.get_parameter_source(param_name) == ParameterSource.COMMANDLINE:
+                return ctx.params[param_name]
+            return saved.get(saved_key, default)
+
+        config = SetupConfig(
+            packages=merged_packages,
+            editable=tuple(Path(p) for p in merged_editable),
+            name=name,
+            base=Path(saved.get("base", str(resolved_base))) if base is None else resolved_base,
+            constraints=merged_constraints,
+            overrides=merged_overrides,
+            policy=_resolve("policy", "policy", "latest"),
+            no_system_constraints=_resolve("no_system_constraints", "no_system_constraints", False),
+            no_system_overrides=_resolve("no_system_overrides", "no_system_overrides", False),
+            torch_backend=_resolve("torch_backend", "torch_backend", "cpu"),
+            install_kernel=_resolve("install_kernel", "install_kernel", False),
+            display_name=_resolve("display_name", "display_name", None),
+            dry_run=dry_run,
+            verbose=verbose,
+        )
+    else:
+        config = SetupConfig(
+            packages=tuple(packages), editable=tuple(editable), name=name,
+            base=resolved_base,
+            display_name=display_name, constraints=tuple(Path(p) for p in constraints),
+            overrides=tuple(Path(p) for p in overrides), policy=policy,
+            no_system_constraints=no_system_constraints, no_system_overrides=no_system_overrides,
+            torch_backend=torch_backend, install_kernel=install_kernel,
+            dry_run=dry_run, verbose=verbose,
+        )
     create_environment(config)
 
 
